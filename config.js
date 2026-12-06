@@ -8,7 +8,7 @@ window.VAP_CONFIG = {
     "https://txuhnuyqsczmiwlqozqn.supabase.co",
 
   SUPABASE_ANON_KEY:
-    "PASTE_YOUR_SUPABASE_ANON_PUBLIC_KEY_HERE",
+    "sb_publishable_tJ9SNBbueOqH2yXA8n2Vqw_MMwomo6b",
 
   WORKER_URL:
     "https://vap-backend.zolam035.workers.dev",
