@@ -1,0 +1,14 @@
+
+{
+  "name": "VAP - Watch Create Connect",
+  "short_name": "VAP",
+  "description": "VAP Social Video Platform",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090909",
+  "theme_color": "#d9ad50",
+  "categories": ["social", "video", "entertainment"],
+  "icons": []
+}
