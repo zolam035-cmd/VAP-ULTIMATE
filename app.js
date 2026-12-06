@@ -1,8 +1,7 @@
-
 /************************************************************
- * VAP ULTIMATE - APP.JS V6
- * Supabase + Cloudflare Worker + Mux
- * Comments System + Like + View Counters
+ * VAP ULTIMATE - APP.JS V7
+ * PART 1/3
+ * Supabase + Authentication + Navigation
  ************************************************************/
 
 (() => {
@@ -11,55 +10,51 @@
 /* ================= CONFIG ================= */
 
 const cfg = window.VAP_CONFIG || {};
-const SUPABASE_URL = cfg.SUPABASE_URL;
-const SUPABASE_KEY = cfg.SUPABASE_ANON_KEY;
+
+const SUPABASE_URL = cfg.SUPABASE_URL || "";
+const SUPABASE_KEY = cfg.SUPABASE_ANON_KEY || "";
 const WORKER_URL = (cfg.WORKER_URL || "").replace(/\/$/, "");
 
 const $ = id => document.getElementById(id);
-
-const supabaseLib = window.supabase;
+const $$ = selector => [...document.querySelectorAll(selector)];
 
 let db = null;
 let currentUser = null;
-let currentSession = null;
 let currentProfile = null;
-let authMode = "login";
+let currentPage = "feedPage";
 let feedMode = "latest";
-let liveData = null;
-let cameraStream = null;
-let hlsInstances = [];
+let activeVideoId = null;
 let feedObserver = null;
-let toastTimer = null;
+let currentLiveSession = null;
 
 const viewedVideoIds = new Set();
+const likedVideoIds = new Set();
+const followingIds = new Set();
 
-const PAGE_IDS = [
-  "feedPage",
-  "searchPage",
-  "uploadPage",
-  "livePage",
-  "walletPage",
-  "profilePage",
-  "adminPage"
-];
+/* ================= START SUPABASE ================= */
+
+if (
+  window.supabase &&
+  typeof window.supabase.createClient === "function" &&
+  SUPABASE_URL &&
+  SUPABASE_KEY
+) {
+  db = window.supabase.createClient(
+    SUPABASE_URL,
+    SUPABASE_KEY
+  );
+} else {
+  console.error("VAP: Supabase configuration missing.");
+}
 
 /* ================= HELPERS ================= */
 
-function toast(message) {
-  const el = $("toast");
-  if (!el) {
-    console.log(message);
-    return;
-  }
+function showMessage(id, message, type = "info") {
+  const el = $(id);
+  if (!el) return;
 
   el.textContent = message;
-  el.style.display = "block";
-
-  clearTimeout(toastTimer);
-
-  toastTimer = setTimeout(() => {
-    el.style.display = "none";
-  }, 3500);
+  el.dataset.type = type;
 }
 
 function escapeHTML(value) {
@@ -72,13 +67,20 @@ function escapeHTML(value) {
   })[char]);
 }
 
-function money(value) {
-  return Number(value || 0).toLocaleString("en-US");
+function formatNumber(value) {
+  return new Intl.NumberFormat().format(Number(value || 0));
 }
 
-function setText(id, value) {
-  const el = $(id);
-  if (el) el.textContent = value ?? "";
+function timeAgo(dateValue) {
+  const date = new Date(dateValue);
+  const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+
+  if (!Number.isFinite(seconds)) return "";
+
+  if (seconds < 60) return "Just now";
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m ago";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago";
+  return Math.floor(seconds / 86400) + "d ago";
 }
 
 function showModal(id) {
@@ -89,176 +91,117 @@ function hideModal(id) {
   $(id)?.classList.remove("open");
 }
 
-function setBusy(button, busy, text) {
+function setButtonLoading(button, loading, text = "Please wait...") {
   if (!button) return;
 
-  if (busy) {
-    if (!button.dataset.oldText) {
-      button.dataset.oldText = button.textContent;
-    }
-
+  if (loading) {
+    button.dataset.oldText = button.textContent;
+    button.textContent = text;
     button.disabled = true;
-    button.textContent = text || "Please wait...";
   } else {
+    button.textContent = button.dataset.oldText || button.textContent;
     button.disabled = false;
-
-    if (button.dataset.oldText) {
-      button.textContent = button.dataset.oldText;
-      delete button.dataset.oldText;
-    }
   }
 }
 
-function requireLogin() {
-  if (currentUser) return true;
+/* ================= WORKER REQUEST ================= */
 
-  toast("Please sign in first.");
-  showModal("authModal");
-
-  return false;
-}
-
-async function workerRequest(path, method = "GET", body = null) {
+async function workerRequest(path, options = {}) {
   if (!WORKER_URL) {
-    throw new Error("Worker URL is missing in config.js");
-  }
-
-  if (!currentSession?.access_token) {
-    throw new Error("Please sign in again.");
+    throw new Error("Cloudflare Worker URL is missing.");
   }
 
   const response = await fetch(WORKER_URL + path, {
-    method,
+    method: options.method || "GET",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": "Bearer " + currentSession.access_token
+      ...(options.headers || {})
     },
-    body: body ? JSON.stringify(body) : undefined
+    body: options.body
+      ? JSON.stringify(options.body)
+      : undefined
   });
 
-  const data = await response.json().catch(() => ({}));
+  const result = await response.json().catch(() => ({}));
 
-  if (!response.ok || data.success === false) {
+  if (!response.ok || result.success === false) {
     throw new Error(
-      data.error ||
-      data.message ||
-      "Server request failed (" + response.status + ")"
+      result.error ||
+      result.message ||
+      "Server request failed."
     );
   }
 
-  return data;
+  return result;
 }
 
-/* ================= NAVIGATION ================= */
+/* ================= AUTH MODE ================= */
 
-function page(pageId) {
-  if (!PAGE_IDS.includes(pageId)) return;
-
-  PAGE_IDS.forEach(id => {
-    const el = $(id);
-
-    if (el) {
-      el.classList.toggle("active", id === pageId);
-    }
-  });
-
-  document.querySelectorAll(
-    ".nav-item, .nav-create, [data-page]"
-  ).forEach(button => {
-    if (button.dataset.page) {
-      button.classList.toggle(
-        "active",
-        button.dataset.page === pageId
-      );
-    }
-  });
-
-  if (pageId === "feedPage") loadFeed();
-  if (pageId === "walletPage") loadWallet();
-  if (pageId === "profilePage") loadProfile();
-  if (pageId === "livePage") loadLivePage();
-  if (pageId === "adminPage") loadAdminPayments();
-}
-
-/* ================= AUTH ================= */
-
-function updateAuthUI() {
-  const authBtn = $("authOpen");
-
-  if (authBtn) {
-    authBtn.textContent = currentUser ? "Sign out" : "Sign in";
-  }
-
-  const profileTop = $("profileTop");
-
-  if (profileTop) {
-    profileTop.classList.toggle("hidden", !currentUser);
-
-    profileTop.textContent = (
-      currentProfile?.display_name ||
-      currentUser?.email ||
-      "V"
-    ).slice(0, 1).toUpperCase();
-  }
-}
+let authMode = "login";
 
 function setAuthMode(mode) {
-  authMode = mode;
+  authMode = mode === "signup" ? "signup" : "login";
 
-  const signup = mode === "signup";
+  const nameField = $("authName");
+  const submit = $("authSubmit");
+  const switchButton = $("authSwitch");
 
-  setText(
-    "authTitle",
-    signup ? "Create your VAP account" : "Welcome to VAP"
-  );
-
-  setText(
-    "authSubmit",
-    signup ? "Create account" : "Sign in"
-  );
-
-  setText(
-    "authSwitchText",
-    signup ? "Already have an account?" : "New to VAP?"
-  );
-
-  setText(
-    "authSwitch",
-    signup ? "Sign in" : "Create account"
-  );
-
-  $("authName")?.classList.toggle("hidden", !signup);
-
-  if ($("authName")) {
-    $("authName").required = signup;
+  if (nameField) {
+    nameField.style.display =
+      authMode === "signup" ? "block" : "none";
+    nameField.required = authMode === "signup";
   }
+
+  if (submit) {
+    submit.textContent =
+      authMode === "signup" ? "Create Account" : "Sign In";
+  }
+
+  if (switchButton) {
+    switchButton.textContent =
+      authMode === "signup"
+        ? "Already have an account? Sign In"
+        : "Create a new account";
+  }
+
+  showMessage("authMessage", "");
 }
 
+/* ================= AUTHENTICATION ================= */
+
 async function handleAuth(event) {
-  event.preventDefault();
+  event?.preventDefault();
 
   if (!db) {
-    return toast("Supabase is not configured.");
+    showMessage(
+      "authMessage",
+      "Supabase is not configured. Check config.js.",
+      "error"
+    );
+    return;
   }
 
+  const name = $("authName")?.value.trim() || "";
+  const email = $("authEmail")?.value.trim().toLowerCase() || "";
+  const password = $("authPassword")?.value || "";
   const button = $("authSubmit");
-  const email = $("authEmail")?.value.trim();
-  const password = $("authPassword")?.value;
-  const name = $("authName")?.value.trim();
 
   if (!email || !password) {
-    return toast("Enter email and password.");
-  }
-
-  if (password.length < 8) {
-    return toast("Password must be at least 8 characters.");
+    showMessage("authMessage", "Email and password are required.", "error");
+    return;
   }
 
   if (authMode === "signup" && !name) {
-    return toast("Enter your name.");
+    showMessage("authMessage", "Please enter your name.", "error");
+    return;
   }
 
-  setBusy(button, true, "Connecting...");
+  if (authMode === "signup" && password.length < 8) {
+    showMessage("authMessage", "Password must be at least 8 characters.", "error");
+    return;
+  }
+
+  setButtonLoading(button, true);
 
   try {
     let result;
@@ -268,7 +211,10 @@ async function handleAuth(event) {
         email,
         password,
         options: {
-          data: { display_name: name }
+          data: {
+            full_name: name,
+            username: name.toLowerCase().replace(/\s+/g, "")
+          }
         }
       });
     } else {
@@ -281,31 +227,89 @@ async function handleAuth(event) {
     if (result.error) throw result.error;
 
     if (authMode === "signup" && !result.data.session) {
-      setText(
+      showMessage(
         "authMessage",
-        "Account created. Check your email to confirm, then sign in."
+        "Account created. Check your email to confirm, then sign in.",
+        "success"
       );
-
-      toast("Check your email for confirmation.");
       return;
     }
 
-    currentSession = result.data.session;
     currentUser = result.data.user;
-
     await loadProfile();
-    hideModal("authModal");
-    updateAuthUI();
 
-    toast("Welcome to VAP!");
-    page("feedPage");
+    hideModal("authModal");
+    updateAuthButton();
+
+    await loadFeed();
 
   } catch (error) {
-    setText("authMessage", error.message || "Authentication failed.");
-    toast(error.message || "Sign in failed.");
+    console.error("VAP Auth:", error);
 
+    showMessage(
+      "authMessage",
+      error.message || "Authentication failed.",
+      "error"
+    );
   } finally {
-    setBusy(button, false);
+    setButtonLoading(button, false);
+  }
+}
+
+/* ================= PROFILE ================= */
+
+async function loadProfile() {
+  if (!db || !currentUser) return null;
+
+  try {
+    const { data, error } = await db
+      .from("profiles")
+      .select("*")
+      .eq("id", currentUser.id)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    if (!data) {
+      const newProfile = {
+        id: currentUser.id,
+        username:
+          currentUser.user_metadata?.username ||
+          (currentUser.email || "user").split("@")[0],
+        full_name:
+          currentUser.user_metadata?.full_name || "VAP User"
+      };
+
+      const inserted = await db
+        .from("profiles")
+        .upsert(newProfile)
+        .select()
+        .single();
+
+      if (inserted.error) throw inserted.error;
+      currentProfile = inserted.data;
+    } else {
+      currentProfile = data;
+    }
+
+    return currentProfile;
+
+  } catch (error) {
+    console.error("Profile loading error:", error);
+    return null;
+  }
+}
+
+/* ================= AUTH BUTTON ================= */
+
+function updateAuthButton() {
+  const button = $("authOpen");
+  if (!button) return;
+
+  if (currentUser) {
+    button.textContent = "Sign Out";
+  } else {
+    button.textContent = "Sign In";
   }
 }
 
@@ -315,885 +319,795 @@ async function signOut() {
   const { error } = await db.auth.signOut();
 
   if (error) {
-    return toast(error.message);
-  }
-
-  currentUser = null;
-  currentSession = null;
-  currentProfile = null;
-
-  updateAuthUI();
-
-  toast("Signed out.");
-  page("feedPage");
-}
-
-async function loadProfileData() {
-  if (!currentUser) return;
-
-  const { data, error } = await db
-    .from("profiles")
-    .select("*")
-    .eq("id", currentUser.id)
-    .maybeSingle();
-
-  if (!error) {
-    currentProfile = data || null;
-  }
-
-  updateAuthUI();
-}
-
-async function loadProfile() {
-  if (!currentUser) {
-    setText(
-      "profileContent",
-      "Please sign in to view your profile."
-    );
+    alert(error.message);
     return;
   }
 
-  await loadProfileData();
+  currentUser = null;
+  currentProfile = null;
 
-  const name =
-    currentProfile?.display_name ||
-    currentUser.user_metadata?.display_name ||
-    currentUser.email;
+  likedVideoIds.clear();
+  followingIds.clear();
+  viewedVideoIds.clear();
 
-  const el = $("profileContent");
-  if (!el) return;
-
-  el.innerHTML = `
-    <div class="panel">
-      <h2>${escapeHTML(name)}</h2>
-
-      <p class="muted">
-        ${escapeHTML(currentUser.email)}
-      </p>
-
-      <p>
-        ${escapeHTML(currentProfile?.bio || "Welcome to VAP!")}
-      </p>
-
-      <button id="editProfileBtn" class="gold-btn full">
-        Edit profile name
-      </button>
-
-      <button id="myAdminBtn" class="field full">
-        Admin dashboard
-      </button>
-
-      <button id="profileSignOut" class="field full">
-        Sign out
-      </button>
-    </div>
-  `;
-
-  $("editProfileBtn")?.addEventListener("click", editProfile);
-
-  $("myAdminBtn")?.addEventListener(
-    "click",
-    () => page("adminPage")
-  );
-
-  $("profileSignOut")?.addEventListener("click", signOut);
+  updateAuthButton();
+  page("feedPage");
+  await loadFeed();
 }
 
-async function editProfile() {
-  if (!requireLogin()) return;
+/* ================= SESSION RESTORE ================= */
 
-  const oldName = currentProfile?.display_name || "";
+async function restoreSession() {
+  if (!db) return;
 
-  const name = prompt(
-    "Enter your display name:",
-    oldName
-  );
+  try {
+    const { data, error } = await db.auth.getSession();
+    if (error) throw error;
 
-  if (!name?.trim()) return;
+    currentUser = data.session?.user || null;
 
-  const { error } = await db.from("profiles").upsert({
-    id: currentUser.id,
-    display_name: name.trim()
+    if (currentUser) {
+      await loadProfile();
+    }
+
+    updateAuthButton();
+
+  } catch (error) {
+    console.error("Session restore error:", error);
+  }
+}
+
+/* ================= NAVIGATION ================= */
+
+function page(pageId) {
+  const target = $(pageId);
+  if (!target) {
+    console.warn("VAP page not found:", pageId);
+    return;
+  }
+
+  $$(".page").forEach(section => {
+    section.classList.remove("active");
   });
 
-  if (error) {
-    return toast(error.message);
+  target.classList.add("active");
+  currentPage = pageId;
+
+  $$("[data-page]").forEach(button => {
+    button.classList.toggle(
+      "active",
+      button.dataset.page === pageId
+    );
+  });
+
+  if (pageId === "feedPage") {
+    loadFeed();
+  }
+
+  if (pageId === "profilePage") {
+    loadMyProfile();
+  }
+
+  if (pageId === "walletPage") {
+    loadWallet();
+  }
+
+  if (pageId === "adminPage") {
+    loadAdmin();
+  }
+}
+
+/* ================= MY PROFILE ================= */
+
+async function loadMyProfile() {
+  if (!currentUser) {
+    page("feedPage");
+    showModal("authModal");
+    return;
   }
 
   await loadProfile();
 
-  toast("Profile updated.");
+  const name = $("profileName");
+  const username = $("profileUsername");
+
+  if (name) {
+    name.textContent =
+      currentProfile?.full_name || "VAP User";
+  }
+
+  if (username) {
+    username.textContent =
+      "@" + (currentProfile?.username || "user");
+  }
+      }
+  /* ================= VIDEO FEED ================= */
+
+async function loadFeed() {
+  if (!db) return;
+
+  const feed = $("feed");
+  if (!feed) return;
+
+  feed.innerHTML = `
+    <div class="loading-state">
+      Loading VAP videos...
+    </div>
+  `;
+
+  try {
+    let query = db
+      .from("videos")
+      .select(`
+        id,
+        user_id,
+        caption,
+        title,
+        playback_id,
+        status,
+        created_at,
+        profiles (
+          username,
+          full_name,
+          avatar_url
+        )
+      `)
+      .eq("status", "ready")
+      .order("created_at", { ascending: false })
+      .limit(30);
+
+    if (feedMode === "following" && currentUser) {
+      const { data: follows, error: followError } = await db
+        .from("follows")
+        .select("following_id")
+        .eq("follower_id", currentUser.id);
+
+      if (followError) throw followError;
+
+      const ids = (follows || []).map(item => item.following_id);
+
+      if (!ids.length) {
+        feed.innerHTML = `<div class="empty-state">Follow creators to see their videos here.</div>`;
+        return;
+      }
+
+      query = query.in("user_id", ids);
+    }
+
+    const { data, error } = await query;
+
+    if (error) throw error;
+
+    if (!data?.length) {
+      feed.innerHTML = `
+        <div class="empty-state">
+          <h3>No videos yet</h3>
+          <p>Be the first to upload a video to VAP!</p>
+        </div>
+      `;
+      return;
+    }
+
+    renderFeed(data);
+
+  } catch (error) {
+    console.error("Feed error:", error);
+    feed.innerHTML = `
+      <div class="empty-state">
+        <p>Could not load videos.</p>
+        <small>${escapeHTML(error.message)}</small>
+      </div>
+    `;
+  }
 }
 
-/* ================= PART 1 END ================= */
+/* ================= RENDER VIDEOS ================= */
 
+function renderFeed(videos) {
+  const feed = $("feed");
+  if (!feed) return;
 
-/* ================= VIDEO FEED ================= */
+  feed.innerHTML = videos.map(video => {
+    const profile = video.profiles || {};
+    const username = profile.username || "vap_user";
+    const creatorName = profile.full_name || username;
+    const playback = video.playback_id
+      ? `https://stream.mux.com/${encodeURIComponent(video.playback_id)}.m3u8`
+      : "";
 
-function destroyHls() {
+    return `
+      <article class="video-card"
+        data-video-id="${escapeHTML(video.id)}"
+        data-user-id="${escapeHTML(video.user_id)}">
+
+        <video
+          class="feed-video"
+          playsinline
+          webkit-playsinline
+          muted
+          loop
+          preload="metadata"
+          data-playback="${escapeHTML(playback)}">
+        </video>
+
+        <div class="video-overlay">
+          <div class="video-info">
+            <div class="creator-name">
+              @${escapeHTML(username)}
+            </div>
+
+            <div class="creator-full-name">
+              ${escapeHTML(creatorName)}
+            </div>
+
+            <p class="video-caption">
+              ${escapeHTML(video.caption || video.title || "")}
+            </p>
+          </div>
+
+          <div class="video-actions">
+            <button data-action="like"
+              data-id="${escapeHTML(video.id)}"
+              aria-label="Like">
+              ❤️
+              <span class="like-count">0</span>
+            </button>
+
+            <button data-action="comment"
+              data-id="${escapeHTML(video.id)}"
+              aria-label="Comment">
+              💬
+              <span class="comment-count">0</span>
+            </button>
+
+            <button data-action="share"
+              data-id="${escapeHTML(video.id)}"
+              aria-label="Share">
+              ↗
+              <span>Share</span>
+            </button>
+
+            <button data-action="follow"
+              data-id="${escapeHTML(video.user_id)}"
+              aria-label="Follow">
+              ➕
+              <span>Follow</span>
+            </button>
+          </div>
+        </div>
+      </article>
+    `;
+  }).join("");
+
+  setupFeedObserver();
+  loadVideoStats(videos);
+  loadUserLikes(videos);
+  loadFollowingStatus(videos);
+}
+
+/* ================= VIDEO PLAYBACK ================= */
+
+function setupFeedObserver() {
   if (feedObserver) {
     feedObserver.disconnect();
-    feedObserver = null;
   }
 
-  hlsInstances.forEach(instance => {
-    try {
-      instance.destroy();
-    } catch (_) {}
-  });
-
-  hlsInstances = [];
-}
-
-function playVideo(video) {
-  if (!video || !video.dataset.playback) return;
-
-  const url =
-    "https://stream.mux.com/" +
-    encodeURIComponent(video.dataset.playback) +
-    ".m3u8";
-
-  video.muted = true;
-  video.playsInline = true;
-
-  if (video.canPlayType("application/vnd.apple.mpegurl")) {
-    video.src = url;
-    video.play().catch(() => {});
-  } else if (window.Hls && window.Hls.isSupported()) {
-    const hls = new Hls({ enableWorker: true });
-
-    hls.loadSource(url);
-    hls.attachMedia(video);
-
-    hls.on(Hls.Events.MANIFEST_PARSED, () => {
-      video.play().catch(() => {});
-    });
-
-    hlsInstances.push(hls);
-  } else {
-    video.src = url;
-  }
-}
-
-/* ================= VIDEO COUNTERS ================= */
-
-async function getVideoStats(videoIds) {
-  if (!videoIds?.length) return {};
-
-  const { data, error } = await db
-    .from("video_stats")
-    .select("video_id,like_count,comment_count,view_count")
-    .in("video_id", videoIds);
-
-  if (error) {
-    console.warn("Video stats error:", error.message);
-    return {};
-  }
-
-  const result = {};
-
-  (data || []).forEach(row => {
-    result[row.video_id] = {
-      likes: Number(row.like_count || 0),
-      comments: Number(row.comment_count || 0),
-      views: Number(row.view_count || 0)
-    };
-  });
-
-  return result;
-}
-
-async function getMyLikes(videoIds) {
-  if (!currentUser || !videoIds?.length) {
-    return new Set();
-  }
-
-  const { data, error } = await db
-    .from("likes")
-    .select("video_id")
-    .eq("user_id", currentUser.id)
-    .in("video_id", videoIds);
-
-  if (error) {
-    console.warn("My likes error:", error.message);
-    return new Set();
-  }
-
-  return new Set((data || []).map(row => row.video_id));
-}
-
-function findVideoCard(videoId) {
-  return Array.from(
-    document.querySelectorAll(".video-card")
-  ).find(card => card.dataset.videoId === videoId);
-}
-
-function updateCounterDisplay(videoId, counts) {
-  const card = findVideoCard(videoId);
-  if (!card) return;
-
-  const likeCount = card.querySelector('[data-count="likes"]');
-  const commentCount = card.querySelector('[data-count="comments"]');
-  const viewCount = card.querySelector('[data-count="views"]');
-
-  if (likeCount) likeCount.textContent = money(counts.likes);
-  if (commentCount) commentCount.textContent = money(counts.comments);
-  if (viewCount) viewCount.textContent = money(counts.views);
-}
-
-async function refreshVideoStats(videoId) {
-  if (!db || !videoId) return;
-
-  const { data, error } = await db
-    .from("video_stats")
-    .select("video_id,like_count,comment_count,view_count")
-    .eq("video_id", videoId)
-    .maybeSingle();
-
-  if (error) {
-    console.warn("Counter refresh error:", error.message);
-    return;
-  }
-
-  if (!data) return;
-
-  updateCounterDisplay(videoId, {
-    likes: Number(data.like_count || 0),
-    comments: Number(data.comment_count || 0),
-    views: Number(data.view_count || 0)
-  });
-}
-
-async function refreshLikeButton(videoId) {
-  if (!currentUser) return;
-
-  const card = findVideoCard(videoId);
-  if (!card) return;
-
-  const button = card.querySelector('[data-action="like"]');
-  if (!button) return;
-
-  const { data, error } = await db
-    .from("likes")
-    .select("id")
-    .eq("video_id", videoId)
-    .eq("user_id", currentUser.id)
-    .maybeSingle();
-
-  if (error) {
-    console.warn("Like state error:", error.message);
-    return;
-  }
-
-  const liked = !!data;
-
-  button.classList.toggle("liked", liked);
-  button.dataset.liked = liked ? "1" : "0";
-}
-
-/* ================= VIDEO VIEWS ================= */
-
-async function recordVideoView(videoId) {
-  if (!currentUser || !videoId) return;
-
-  if (viewedVideoIds.has(videoId)) return;
-
-  viewedVideoIds.add(videoId);
-
-  const { data, error } = await db
-    .from("video_views")
-    .upsert(
-      {
-        video_id: videoId,
-        user_id: currentUser.id
-      },
-      {
-        onConflict: "video_id,user_id",
-        ignoreDuplicates: true
-      }
-    )
-    .select("id");
-
-  if (error) {
-    viewedVideoIds.delete(videoId);
-    console.warn("View recording error:", error.message);
-    return;
-  }
-
-  if (data?.length) {
-    await refreshVideoStats(videoId);
-  }
-}
-
-function watchFeedVideos() {
-  const videos = document.querySelectorAll(
-    "#feed video[data-playback]"
-  );
-
-  if (!("IntersectionObserver" in window)) {
-    videos.forEach(video => {
-      playVideo(video);
-
-      recordVideoView(
-        video.closest(".video-card")?.dataset.videoId
-      );
-    });
-
-    return;
-  }
+  const feed = $("feed");
+  if (!feed) return;
 
   feedObserver = new IntersectionObserver(entries => {
     entries.forEach(entry => {
-      const video = entry.target;
+      const video = entry.target.querySelector("video");
+      if (!video) return;
 
-      if (
-        entry.isIntersecting &&
-        entry.intersectionRatio > 0.6
-      ) {
-        videos.forEach(other => {
+      if (entry.isIntersecting && entry.intersectionRatio >= 0.65) {
+        $$(".feed-video").forEach(other => {
           if (other !== video) other.pause();
         });
 
-        if (!video.dataset.loaded) {
-          video.dataset.loaded = "1";
-          playVideo(video);
-        } else {
-          video.play().catch(() => {});
+        activeVideoId = entry.target.dataset.videoId;
+
+        if (!video.src) {
+          const playback = video.dataset.playback;
+
+          if (playback && window.Hls && Hls.isSupported()) {
+            const hls = new Hls({
+              enableWorker: true,
+              maxBufferLength: 20
+            });
+
+            hls.loadSource(playback);
+            hls.attachMedia(video);
+            video._vapHls = hls;
+          } else if (playback && video.canPlayType("application/vnd.apple.mpegurl")) {
+            video.src = playback;
+          }
         }
 
-        const videoId =
-          video.closest(".video-card")?.dataset.videoId;
+        video.play().catch(() => {
+          video.muted = true;
+        });
 
-        recordVideoView(videoId);
+        countVideoView(entry.target.dataset.videoId);
 
       } else {
         video.pause();
       }
     });
   }, {
-    threshold: [0.2, 0.6, 0.9]
+    root: feed,
+    threshold: [0.65, 0.85]
   });
 
-  videos.forEach(video => feedObserver.observe(video));
+  $$(".video-card").forEach(card => {
+    feedObserver.observe(card);
+  });
 }
 
-/* ================= LOAD FEED ================= */
+/* ================= VIEW COUNTER ================= */
 
-async function loadFeed() {
-  const feed = $("feed");
+async function countVideoView(videoId) {
+  if (!db || !currentUser || viewedVideoIds.has(videoId)) return;
 
-  if (!feed || !db) return;
+  viewedVideoIds.add(videoId);
 
-  destroyHls();
+  const { error } = await db
+    .from("video_views")
+    .upsert({
+      video_id: videoId,
+      user_id: currentUser.id
+    }, {
+      onConflict: "video_id,user_id",
+      ignoreDuplicates: true
+    });
 
-  feed.innerHTML =
-    '<div class="panel">Loading videos...</div>';
-
-  try {
-    let query = db.from("videos")
-      .select("id,user_id,caption,playback_id,status,created_at")
-      .eq("status", "ready")
-      .not("playback_id", "is", null)
-      .order("created_at", { ascending: false })
-      .limit(30);
-
-    const { data, error } = await query;
-
-    if (error) throw error;
-
-    let videos = data || [];
-
-    if (feedMode === "following") {
-      if (!currentUser) {
-        feed.innerHTML =
-          '<div class="panel">Sign in to see videos from creators you follow.</div>';
-        return;
-      }
-
-      const followsResult = await db.from("follows")
-        .select("following_id")
-        .eq("follower_id", currentUser.id);
-
-      if (followsResult.error) throw followsResult.error;
-
-      const ids = (followsResult.data || [])
-        .map(row => row.following_id);
-
-      videos = videos.filter(video =>
-        ids.includes(video.user_id)
-      );
-    }
-
-    if (!videos.length) {
-      feed.innerHTML =
-        '<div class="panel">No videos yet. Be the first to upload a video!</div>';
-      return;
-    }
-
-    const videoIds = videos.map(video => video.id);
-
-    const [stats, myLikes] = await Promise.all([
-      getVideoStats(videoIds),
-      getMyLikes(videoIds)
-    ]);
-
-    feed.innerHTML = videos.map(video => {
-      const count = stats[video.id] || {
-        likes: 0,
-        comments: 0,
-        views: 0
-      };
-
-      const liked = myLikes.has(video.id);
-
-      return `
-        <article class="video-card"
-          data-video-id="${escapeHTML(video.id)}">
-
-          <video muted playsinline loop preload="none"
-            data-playback="${escapeHTML(video.playback_id)}">
-          </video>
-
-          <div class="vap-video-info">
-            <p>@${escapeHTML(video.user_id.slice(0, 8))}</p>
-            <p>${escapeHTML(video.caption || "")}</p>
-          </div>
-
-          <div class="vap-video-actions">
-
-            <button data-action="like"
-              data-id="${escapeHTML(video.id)}"
-              data-liked="${liked ? "1" : "0"}"
-              class="${liked ? "liked" : ""}">
-              ❤️ <span data-count="likes">${money(count.likes)}</span>
-            </button>
-
-            <button data-action="comment"
-              data-id="${escapeHTML(video.id)}">
-              💬 <span data-count="comments">${money(count.comments)}</span>
-            </button>
-
-            <button data-action="follow"
-              data-user="${escapeHTML(video.user_id)}">
-              ＋
-            </button>
-
-            <button data-action="share"
-              data-id="${escapeHTML(video.id)}">
-              ↗
-            </button>
-
-            <span class="vap-view-count">
-              👁️ <span data-count="views">${money(count.views)}</span>
-            </span>
-
-          </div>
-        </article>
-      `;
-    }).join("");
-
-    watchFeedVideos();
-
-  } catch (error) {
-    feed.innerHTML =
-      `<div class="panel">Feed error: ${escapeHTML(error.message)}</div>`;
+  if (error) {
+    console.warn("View count:", error.message);
   }
+}
+
+/* ================= VIDEO STATISTICS ================= */
+
+async function loadVideoStats(videos) {
+  if (!db || !videos?.length) return;
+
+  const ids = videos.map(video => video.id);
+
+  const { data, error } = await db
+    .from("video_stats")
+    .select("video_id,like_count,comment_count,view_count")
+    .in("video_id", ids);
+
+  if (error) {
+    console.warn("Video stats:", error.message);
+    return;
+  }
+
+  (data || []).forEach(stat => {
+    const card = document.querySelector(
+      `.video-card[data-video-id="${CSS.escape(stat.video_id)}"]`
+    );
+
+    if (!card) return;
+
+    card.querySelector(".like-count").textContent =
+      formatNumber(stat.like_count);
+
+    card.querySelector(".comment-count").textContent =
+      formatNumber(stat.comment_count);
+  });
+}
+
+/* ================= LOAD LIKES ================= */
+
+async function loadUserLikes(videos) {
+  if (!db || !currentUser) return;
+
+  const ids = videos.map(video => video.id);
+
+  const { data, error } = await db
+    .from("likes")
+    .select("video_id")
+    .eq("user_id", currentUser.id)
+    .in("video_id", ids);
+
+  if (error) return;
+
+  (data || []).forEach(item => {
+    likedVideoIds.add(item.video_id);
+  });
+
+  updateLikeButtons();
+}
+
+function updateLikeButtons() {
+  $$('[data-action="like"]').forEach(button => {
+    const liked = likedVideoIds.has(button.dataset.id);
+    button.classList.toggle("liked", liked);
+  });
 }
 
 /* ================= LIKE / UNLIKE ================= */
 
-async function likeVideo(videoId) {
-  if (!requireLogin()) return;
+async function toggleLike(videoId) {
+  if (!currentUser) {
+    showModal("authModal");
+    return;
+  }
 
-  const { data: existing, error: checkError } = await db
-    .from("likes")
-    .select("id")
-    .eq("video_id", videoId)
-    .eq("user_id", currentUser.id)
-    .maybeSingle();
+  const alreadyLiked = likedVideoIds.has(videoId);
 
-  if (checkError) return toast(checkError.message);
-
-  if (existing) {
+  if (alreadyLiked) {
     const { error } = await db
       .from("likes")
       .delete()
-      .eq("id", existing.id);
+      .eq("video_id", videoId)
+      .eq("user_id", currentUser.id);
 
-    if (error) return toast(error.message);
+    if (error) {
+      alert(error.message);
+      return;
+    }
 
-    toast("Like removed.");
+    likedVideoIds.delete(videoId);
 
   } else {
-    const { error } = await db.from("likes").insert({
-      video_id: videoId,
-      user_id: currentUser.id
-    });
+    const { error } = await db
+      .from("likes")
+      .insert({
+        video_id: videoId,
+        user_id: currentUser.id
+      });
 
-    if (error) return toast(error.message);
+    if (error) {
+      alert(error.message);
+      return;
+    }
 
-    toast("Liked!");
+    likedVideoIds.add(videoId);
   }
 
-  await Promise.all([
-    refreshVideoStats(videoId),
-    refreshLikeButton(videoId)
-  ]);
-}
-
-/* ================= COMMENTS SYSTEM ================= */
-
-function commentVideo(videoId) {
-  if (!requireLogin()) return;
-
-  let modal = $("vapCommentsModal");
-
-  if (!modal) {
-    modal = document.createElement("div");
-    modal.id = "vapCommentsModal";
-
-    modal.style.cssText = `
-      position:fixed;
-      inset:0;
-      z-index:99999;
-      background:rgba(0,0,0,.85);
-      display:flex;
-      align-items:flex-end;
-      justify-content:center;
-    `;
-
-    modal.innerHTML = `
-      <div style="
-        background:#171717;
-        color:white;
-        width:100%;
-        max-width:600px;
-        height:75vh;
-        border-radius:18px 18px 0 0;
-        display:flex;
-        flex-direction:column;
-        padding:16px;
-        box-sizing:border-box;
-      ">
-
-        <div style="
-          display:flex;
-          justify-content:space-between;
-          align-items:center;
-          border-bottom:1px solid #444;
-          padding-bottom:12px;
-        ">
-          <h3 style="margin:0">Comments</h3>
-
-          <button type="button" id="vapCloseComments"
-            style="background:none;color:white;border:0;font-size:26px">
-            ×
-          </button>
-        </div>
-
-        <div id="vapCommentsList" style="
-          flex:1;
-          overflow-y:auto;
-          padding:12px 0;
-        ">
-          Loading comments...
-        </div>
-
-        <form id="vapCommentForm" style="
-          display:flex;
-          gap:8px;
-          padding-top:12px;
-          border-top:1px solid #444;
-        ">
-          <input id="vapCommentInput"
-            type="text"
-            maxlength="2000"
-            placeholder="Write a comment..."
-            required
-            style="
-              flex:1;
-              min-width:0;
-              padding:13px;
-              border-radius:25px;
-              border:1px solid #555;
-              background:#292929;
-              color:white;
-              outline:none;
-              font-size:15px;
-            ">
-
-          <button id="vapCommentSend"
-            type="submit"
-            style="
-              padding:0 18px;
-              border:0;
-              border-radius:25px;
-              background:#d6a52a;
-              color:#111;
-              font-weight:bold;
-            ">
-            Send
-          </button>
-        </form>
-      </div>
-    `;
-
-    document.body.appendChild(modal);
-
-    $("vapCloseComments").addEventListener("click", () => {
-      modal.remove();
-    });
-  }
-
-  modal.dataset.videoId = videoId;
-  modal.style.display = "flex";
-
-  loadComments(videoId);
-}
-
-async function loadComments(videoId) {
-  const box = $("vapCommentsList");
-
-  if (!box || !db) return;
-
-  box.textContent = "Loading comments...";
-
-  const { data, error } = await db
-    .from("comments")
-    .select("id,user_id,content,created_at")
-    .eq("video_id", videoId)
-    .order("created_at", { ascending: true });
-
-  if (error) {
-    box.textContent =
-      "Could not load comments: " + error.message;
-
-    console.error("Load comments error:", error);
-    return;
-  }
-
-  if (!data?.length) {
-    box.textContent =
-      "No comments yet. Be the first to comment!";
-    return;
-  }
-
-  box.innerHTML = data.map(comment => `
-    <div style="
-      padding:12px 8px;
-      border-bottom:1px solid #333;
-      overflow-wrap:anywhere;
-    ">
-      <b style="color:#e2b63e">
-        @${escapeHTML(String(comment.user_id).slice(0, 8))}
-      </b>
-
-      <p style="margin:6px 0;color:white">
-        ${escapeHTML(comment.content)}
-      </p>
-
-      <small style="color:#999">
-        ${escapeHTML(
-          comment.created_at
-            ? new Date(comment.created_at).toLocaleString()
-            : ""
-        )}
-      </small>
-    </div>
-  `).join("");
-
-  box.scrollTop = box.scrollHeight;
-}
-
-async function postComment(event) {
-  event.preventDefault();
-
-  if (!requireLogin()) return;
-
-  const modal = $("vapCommentsModal");
-  const input = $("vapCommentInput");
-  const button = $("vapCommentSend");
-
-  const videoId = modal?.dataset.videoId;
-  const content = input?.value.trim();
-
-  if (!videoId || !content) return;
-
-  button.disabled = true;
-  button.textContent = "Sending...";
-
-  try {
-    const { error } = await db.from("comments").insert({
-      video_id: videoId,
-      user_id: currentUser.id,
-      content
-    });
-
-    if (error) throw error;
-
-    input.value = "";
-
-    await loadComments(videoId);
-    await refreshVideoStats(videoId);
-
-    toast("Comment posted!");
-
-  } catch (error) {
-    toast("Comment error: " + error.message);
-    console.error("Post comment error:", error);
-
-  } finally {
-    button.disabled = false;
-    button.textContent = "Send";
-    input?.focus();
-  }
+  updateLikeButtons();
+  loadVideoStats([{ id: videoId }]);
 }
 
 /* ================= FOLLOW ================= */
 
-async function followUser(userId) {
-  if (!requireLogin()) return;
+async function loadFollowingStatus(videos) {
+  if (!db || !currentUser) return;
 
-  if (userId === currentUser.id) {
-    return toast("You cannot follow yourself.");
-  }
+  const creatorIds = [
+    ...new Set(videos.map(video => video.user_id))
+  ].filter(id => id !== currentUser.id);
 
-  const { error } = await db.from("follows").insert({
-    follower_id: currentUser.id,
-    following_id: userId
+  if (!creatorIds.length) return;
+
+  const { data, error } = await db
+    .from("follows")
+    .select("following_id")
+    .eq("follower_id", currentUser.id)
+    .in("following_id", creatorIds);
+
+  if (error) return;
+
+  (data || []).forEach(item => {
+    followingIds.add(item.following_id);
   });
 
-  if (error) {
-    if (error.code === "23505") {
-      return toast("Already following.");
-    }
-
-    return toast(error.message);
-  }
-
-  toast("Following creator!");
+  updateFollowButtons();
 }
 
-/* ================= SHARE ================= */
+function updateFollowButtons() {
+  $$('[data-action="follow"]').forEach(button => {
+    const following = followingIds.has(button.dataset.id);
+
+    button.innerHTML = following
+      ? "✓<span>Following</span>"
+      : "➕<span>Follow</span>";
+  });
+}
+
+async function toggleFollow(userId) {
+  if (!currentUser) {
+    showModal("authModal");
+    return;
+  }
+
+  if (userId === currentUser.id) return;
+
+  const following = followingIds.has(userId);
+
+  if (following) {
+    const { error } = await db
+      .from("follows")
+      .delete()
+      .eq("follower_id", currentUser.id)
+      .eq("following_id", userId);
+
+    if (error) return alert(error.message);
+
+    followingIds.delete(userId);
+
+  } else {
+    const { error } = await db
+      .from("follows")
+      .insert({
+        follower_id: currentUser.id,
+        following_id: userId
+      });
+
+    if (error) return alert(error.message);
+
+    followingIds.add(userId);
+  }
+
+  updateFollowButtons();
+}
+
+/* ================= SHARE VIDEO ================= */
 
 async function shareVideo(videoId) {
-  const url =
-    location.origin +
-    location.pathname +
-    "?video=" +
-    encodeURIComponent(videoId);
+  const url = `${location.origin}${location.pathname}?video=${encodeURIComponent(videoId)}`;
 
   try {
     if (navigator.share) {
       await navigator.share({
         title: "VAP Video",
+        text: "Watch this video on VAP!",
         url
       });
     } else if (navigator.clipboard) {
       await navigator.clipboard.writeText(url);
-      toast("Video link copied.");
+      alert("Video link copied!");
     } else {
-      prompt("Copy this video link:", url);
+      prompt("Copy video link:", url);
     }
-  } catch (_) {}
+  } catch (error) {
+    if (error.name !== "AbortError") {
+      console.warn("Share error:", error);
+    }
+  }
 }
 
-/* ================= PART 2 END ================= */
+/* ================= COMMENTS ================= */
 
+async function openComments(videoId) {
+  if (!currentUser) {
+    showModal("authModal");
+    return;
+  }
 
+  let modal = $("commentsModal");
 
-/* ================= VIDEO UPLOAD ================= */
+  if (!modal) {
+    modal = document.createElement("div");
+    modal.id = "commentsModal";
+    modal.className = "modal";
+    modal.innerHTML = `
+      <div class="modal-content comments-panel">
+        <button class="modal-close" data-close="commentsModal">✕</button>
+        <h3>Comments</h3>
+        <div id="commentsList"></div>
+        <form id="commentForm">
+          <input id="commentInput"
+            placeholder="Write a comment..."
+            maxlength="1000"
+            required>
+          <button type="submit">Send</button>
+        </form>
+      </div>
+    `;
+    document.body.appendChild(modal);
 
-async function uploadVideo(file, caption = "") {
-  if (!requireLogin()) return;
-  if (!file) return toast("Choose a video first.");
+    modal.addEventListener("click", event => {
+      if (event.target === modal) hideModal("commentsModal");
+      if (event.target.closest('[data-close="commentsModal"]')) {
+        hideModal("commentsModal");
+      }
+    });
+
+    $("commentForm").addEventListener("submit", submitComment);
+  }
+
+  modal.dataset.videoId = videoId;
+  showModal("commentsModal");
+  await loadComments(videoId);
+}
+
+async function loadComments(videoId) {
+  const list = $("commentsList");
+  if (!list) return;
+
+  list.innerHTML = "Loading comments...";
+
+  const { data, error } = await db
+    .from("comments")
+    .select(`
+      id,
+      content,
+      created_at,
+      profiles(username,full_name)
+    `)
+    .eq("video_id", videoId)
+    .order("created_at", { ascending: false })
+    .limit(100);
+
+  if (error) {
+    list.textContent = error.message;
+    return;
+  }
+
+  if (!data?.length) {
+    list.innerHTML = "<p>No comments yet. Be the first!</p>";
+    return;
+  }
+
+  list.innerHTML = data.map(comment => `
+    <div class="comment-item">
+      <strong>@${escapeHTML(comment.profiles?.username || "user")}</strong>
+      <p>${escapeHTML(comment.content)}</p>
+      <small>${timeAgo(comment.created_at)}</small>
+    </div>
+  `).join("");
+}
+
+async function submitComment(event) {
+  event.preventDefault();
+
+  if (!currentUser) return;
+
+  const modal = $("commentsModal");
+  const videoId = modal?.dataset.videoId;
+  const input = $("commentInput");
+  const content = input?.value.trim();
+
+  if (!videoId || !content) return;
+
+  const { error } = await db
+    .from("comments")
+    .insert({
+      video_id: videoId,
+      user_id: currentUser.id,
+      content
+    });
+
+  if (error) {
+    alert(error.message);
+    return;
+  }
+
+  input.value = "";
+  await loadComments(videoId);
+  await loadVideoStats([{ id: videoId }]);
+  }
+  /* ================= VIDEO UPLOAD ================= */
+
+async function uploadVideo() {
+  if (!currentUser) {
+    showModal("authModal");
+    return;
+  }
+
+  const file = $("videoFile")?.files?.[0];
+  const title = $("videoTitle")?.value.trim() || "";
+
+  if (!file) {
+    showMessage("uploadStatus", "Choose a video first.", "error");
+    return;
+  }
 
   if (!file.type.startsWith("video/")) {
-    return toast("Please select a video file.");
+    showMessage("uploadStatus", "Please choose a video file.", "error");
+    return;
   }
 
-  if (file.size > 200 * 1024 * 1024) {
-    return toast("Maximum video size is 200 MB.");
+  if (file.size > 100 * 1024 * 1024) {
+    showMessage("uploadStatus", "Maximum video size is 100 MB.", "error");
+    return;
   }
+
+  const button = $("uploadBtn");
+  setButtonLoading(button, true, "Uploading...");
 
   try {
-    toast("Preparing video upload...");
+    /*
+      Worker must support:
+      POST /upload
+      JSON: { filename, contentType, title }
+      Response: { uploadUrl, uploadId }
+    */
 
     const upload = await workerRequest("/upload", {
       method: "POST",
-      body: JSON.stringify({
+      body: {
         filename: file.name,
         contentType: file.type,
-        caption
-      })
+        title
+      }
     });
 
     const uploadUrl = upload.uploadUrl || upload.url;
+    const uploadId = upload.uploadId || upload.id;
 
-    if (!uploadUrl) {
-      throw new Error("Worker did not return an upload URL.");
+    if (!uploadUrl || !uploadId) {
+      throw new Error("Worker did not return uploadUrl and uploadId.");
     }
 
     const uploadResponse = await fetch(uploadUrl, {
       method: "PUT",
-      headers: { "Content-Type": file.type },
+      headers: {
+        "Content-Type": file.type
+      },
       body: file
     });
 
     if (!uploadResponse.ok) {
-      throw new Error("Video upload failed: " + uploadResponse.status);
+      throw new Error("Video upload to storage failed.");
     }
 
-    const uploadId = upload.uploadId || upload.id;
-
-    if (!uploadId) {
-      throw new Error("Upload ID missing from Worker response.");
-    }
-
-    const { error } = await db.from("videos").insert({
-      user_id: currentUser.id,
-      caption,
-      mux_upload_id: uploadId,
-      status: "processing"
-    });
+    const { error } = await db
+      .from("videos")
+      .insert({
+        user_id: currentUser.id,
+        title,
+        caption: title,
+        mux_upload_id: uploadId,
+        status: "processing"
+      });
 
     if (error) throw error;
 
-    toast("Upload complete. Video is processing.");
+    showMessage(
+      "uploadStatus",
+      "Video uploaded. Processing will begin shortly.",
+      "success"
+    );
 
-    if ($("uploadCaption")) $("uploadCaption").value = "";
-    if ($("videoFile")) $("videoFile").value = "";
+    $("videoFile").value = "";
+    if ($("videoTitle")) $("videoTitle").value = "";
 
-    await loadFeed();
+    page("feedPage");
 
   } catch (error) {
     console.error("Upload error:", error);
-    toast("Upload error: " + error.message);
+    showMessage("uploadStatus", error.message, "error");
+  } finally {
+    setButtonLoading(button, false);
   }
 }
 
-/* ================= DISCOVER ================= */
+/* ================= SEARCH ================= */
 
-async function searchVideos(searchText) {
+let searchTimer = null;
+
+async function searchVideos(term) {
+  if (!db) return;
+
+  const query = term.trim();
   const results = $("searchResults");
-  if (!results || !db) return;
 
-  const term = String(searchText || "").trim();
+  if (!results) return;
 
-  if (!term) {
+  if (!query) {
     results.innerHTML = "";
     return;
   }
 
-  results.textContent = "Searching...";
+  results.innerHTML = "Searching...";
 
   const { data, error } = await db
     .from("videos")
-    .select("id,user_id,caption,playback_id,status,created_at")
+    .select(`
+      id,
+      title,
+      caption,
+      playback_id,
+      user_id,
+      profiles(username,full_name)
+    `)
     .eq("status", "ready")
-    .ilike("caption", "%" + term + "%")
-    .order("created_at", { ascending: false })
-    .limit(20);
+    .or(`title.ilike.%${query}%,caption.ilike.%${query}%`)
+    .limit(30);
 
   if (error) {
     results.textContent = error.message;
@@ -1201,122 +1115,160 @@ async function searchVideos(searchText) {
   }
 
   if (!data?.length) {
-    results.textContent = "No videos found.";
+    results.innerHTML = "<p>No videos found.</p>";
     return;
   }
 
   results.innerHTML = data.map(video => `
-    <div class="panel">
-      <p>${escapeHTML(video.caption || "Video")}</p>
-      <small>@${escapeHTML(video.user_id.slice(0, 8))}</small>
-      <button data-action="open-video"
-        data-id="${escapeHTML(video.id)}">
-        Open video
-      </button>
-    </div>
+    <button class="search-result"
+      data-open-video="${escapeHTML(video.id)}">
+      <strong>${escapeHTML(video.title || video.caption || "VAP Video")}</strong>
+      <small>@${escapeHTML(video.profiles?.username || "user")}</small>
+    </button>
   `).join("");
 }
 
 /* ================= WALLET ================= */
 
 async function loadWallet() {
-  if (!currentUser || !db) return;
+  if (!currentUser || !db) {
+    showModal("authModal");
+    return;
+  }
 
   const { data, error } = await db
     .from("wallets")
-    .select("*")
+    .select("coins,diamonds")
     .eq("user_id", currentUser.id)
     .maybeSingle();
 
   if (error) {
-    console.warn("Wallet error:", error.message);
+    console.warn("Wallet:", error.message);
     return;
   }
 
-  const coins = Number(data?.coins || 0);
-  const diamonds = Number(data?.diamonds || 0);
-
   if ($("walletCoins")) {
-    $("walletCoins").textContent = money(coins);
+    $("walletCoins").textContent = formatNumber(data?.coins || 0);
   }
 
   if ($("walletDiamonds")) {
-    $("walletDiamonds").textContent = money(diamonds);
+    $("walletDiamonds").textContent = formatNumber(data?.diamonds || 0);
   }
+
+  loadCoinPackages();
+  loadPaymentHistory();
 }
 
-/* ================= COIN PACKAGES ================= */
+async function loadCoinPackages() {
+  const container = $("coinPackages");
+  if (!container) return;
 
-const VAP_COIN_PACKAGES = [
-  { coins: 100, price: 50 },
-  { coins: 250, price: 100 },
-  { coins: 600, price: 200 },
-  { coins: 1500, price: 500 },
-  { coins: 3500, price: 1000 }
-];
+  const { data, error } = await db
+    .from("coin_packages")
+    .select("*")
+    .eq("active", true)
+    .order("price_etb", { ascending: true });
 
-function renderCoinPackages() {
-  const box = $("coinPackages");
-  if (!box) return;
+  if (error) {
+    container.innerHTML = "<p>Could not load coin packages.</p>";
+    return;
+  }
 
-  box.innerHTML = VAP_COIN_PACKAGES.map((pack, index) => `
-    <div class="panel">
-      <h3>🪙 ${money(pack.coins)} Coins</h3>
-      <p>${money(pack.price)} ETB</p>
-      <button data-action="buy-coins"
-        data-index="${index}">
-        Buy Coins
-      </button>
-    </div>
+  if (!data?.length) {
+    container.innerHTML = "<p>No coin packages available.</p>";
+    return;
+  }
+
+  container.innerHTML = data.map(pkg => `
+    <button class="coin-package"
+      data-buy-package="${escapeHTML(pkg.id)}">
+      <strong>${formatNumber(pkg.coins)} Coins</strong>
+      <span>${formatNumber(pkg.price_etb)} ETB</span>
+    </button>
   `).join("");
 }
 
-/* ================= TELEBIRR PAYMENT ================= */
+async function buyCoinPackage(packageId) {
+  if (!currentUser) {
+    showModal("authModal");
+    return;
+  }
 
-async function buyCoins(index) {
-  if (!requireLogin()) return;
+  const { data: pkg, error } = await db
+    .from("coin_packages")
+    .select("*")
+    .eq("id", packageId)
+    .single();
 
-  const pack = VAP_COIN_PACKAGES[index];
-  if (!pack) return;
+  if (error) {
+    alert(error.message);
+    return;
+  }
 
-  const transactionId = prompt(
-    "Enter your Telebirr transaction/reference ID after payment:"
+  if ($("selectedPackage")) {
+    $("selectedPackage").value = packageId;
+  }
+
+  const amount = $("paymentAmount");
+  if (amount) amount.value = pkg.price_etb;
+
+  showMessage(
+    "paymentStatus",
+    `Selected ${pkg.coins} coins. Follow the payment instructions and submit your reference.`,
+    "success"
   );
+}
 
-  if (!transactionId?.trim()) return;
+/* ================= PAYMENT REQUEST ================= */
+
+async function submitPaymentReference() {
+  if (!currentUser) {
+    showModal("authModal");
+    return;
+  }
+
+  const packageId = $("selectedPackage")?.value;
+  const reference = $("paymentReference")?.value.trim();
+
+  if (!packageId) {
+    showMessage("paymentStatus", "Choose a coin package first.", "error");
+    return;
+  }
+
+  if (!reference) {
+    showMessage("paymentStatus", "Enter your payment reference.", "error");
+    return;
+  }
 
   try {
     const result = await workerRequest("/payments/create", {
       method: "POST",
-      body: JSON.stringify({
+      body: {
         userId: currentUser.id,
-        email: currentUser.email,
-        coins: pack.coins,
-        amount: pack.price,
-        transactionId: transactionId.trim(),
-        provider: "telebirr"
-      })
+        packageId,
+        transactionReference: reference
+      }
     });
 
-    if (result.success === false) {
-      throw new Error(result.error || "Payment request failed.");
-    }
+    showMessage(
+      "paymentStatus",
+      result.message || "Payment submitted for admin review.",
+      "success"
+    );
 
-    toast("Payment submitted. Waiting for admin approval.");
-
+    $("paymentReference").value = "";
     await loadPaymentHistory();
 
   } catch (error) {
-    console.error("Payment error:", error);
-    toast("Payment error: " + error.message);
+    showMessage("paymentStatus", error.message, "error");
   }
 }
 
 async function loadPaymentHistory() {
   if (!currentUser || !db) return;
 
-  const box = $("paymentHistory");
-  if (!box) return;
+  const container = $("paymentHistory");
+  if (!container) return;
 
   const { data, error } = await db
     .from("payment_orders")
@@ -1326,334 +1278,319 @@ async function loadPaymentHistory() {
     .limit(20);
 
   if (error) {
-    box.textContent = error.message;
+    container.textContent = error.message;
     return;
   }
 
-  if (!data?.length) {
-    box.textContent = "No payment history.";
-    return;
-  }
-
-  box.innerHTML = data.map(payment => `
-    <div class="panel">
-      <b>${money(payment.amount || 0)} ETB</b>
-      <span>${escapeHTML(payment.status || "pending")}</span>
-      <small>${escapeHTML(payment.created_at || "")}</small>
+  container.innerHTML = (data || []).map(payment => `
+    <div class="payment-row">
+      <strong>${escapeHTML(payment.status || "pending")}</strong>
+      <span>${escapeHTML(payment.transaction_reference || "")}</span>
     </div>
-  `).join("");
+  `).join("") || "<p>No payment history.</p>";
 }
 
 /* ================= ADMIN ================= */
 
-function isAdmin() {
-  return String(currentUser?.email || "").toLowerCase() ===
-    String(cfg.ADMIN_EMAIL || "").toLowerCase();
-}
-
 async function loadAdmin() {
-  if (!isAdmin()) {
-    const box = $("adminPanel");
-    if (box) box.textContent = "Admin access only.";
+  if (!currentUser) {
+    showModal("authModal");
     return;
   }
 
-  const box = $("adminPanel");
-  if (!box) return;
-
-  box.innerHTML = "Loading admin data...";
-
-  try {
-    const { data, error } = await db
-      .from("payment_orders")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(100);
-
-    if (error) throw error;
-
-    box.innerHTML = `
-      <h3>Payment Requests</h3>
-      ${
-        (data || []).map(payment => `
-          <div class="panel">
-            <p>Amount: ${money(payment.amount || 0)} ETB</p>
-            <p>Status: ${escapeHTML(payment.status || "pending")}</p>
-            <p>Reference: ${escapeHTML(payment.transaction_id || "")}</p>
-            <p>User: ${escapeHTML(payment.user_id || "")}</p>
-
-            ${
-              payment.status === "pending"
-                ? `
-                  <button data-action="approve-payment"
-                    data-id="${escapeHTML(payment.id)}">
-                    Approve
-                  </button>
-
-                  <button data-action="reject-payment"
-                    data-id="${escapeHTML(payment.id)}">
-                    Reject
-                  </button>
-                `
-                : ""
-            }
-          </div>
-        `).join("")
-      }
-    `;
-
-  } catch (error) {
-    box.textContent = "Admin error: " + error.message;
+  if (currentUser.email !== "zolam035@gmail.com") {
+    page("feedPage");
+    alert("Admin access only.");
+    return;
   }
+
+  await loadAdminPayments();
 }
 
-async function reviewPayment(paymentId, status) {
-  if (!isAdmin()) return toast("Admin access only.");
+async function loadAdminPayments() {
+  const container = $("adminPayments");
+  if (!container) return;
+
+  container.textContent = "Loading payments...";
 
   try {
-    await workerRequest("/admin/payment-review", {
-      method: "POST",
-      body: JSON.stringify({
-        paymentId,
-        status,
-        adminEmail: currentUser.email
-      })
+    const result = await workerRequest("/admin/payments", {
+      method: "GET"
     });
 
-    toast("Payment " + status + ".");
-    await loadAdmin();
+    const payments = result.payments || [];
+
+    if (!payments.length) {
+      container.innerHTML = "<p>No pending payments.</p>";
+      return;
+    }
+
+    container.innerHTML = payments.map(payment => `
+      <div class="admin-payment">
+        <p>${escapeHTML(payment.email || payment.user_id || "User")}</p>
+        <p>${escapeHTML(payment.transaction_reference || "")}</p>
+        <p>${escapeHTML(payment.status || "pending")}</p>
+
+        <button data-payment-action="approve"
+          data-payment-id="${escapeHTML(payment.id)}">
+          Approve
+        </button>
+
+        <button data-payment-action="reject"
+          data-payment-id="${escapeHTML(payment.id)}">
+          Reject
+        </button>
+      </div>
+    `).join("");
 
   } catch (error) {
-    toast("Review error: " + error.message);
+    container.textContent = error.message;
   }
 }
 
-/* ================= LIVE STREAM ================= */
+async function reviewPayment(paymentId, action) {
+  try {
+    await workerRequest("/admin/payments/review", {
+      method: "POST",
+      body: {
+        paymentId,
+        action
+      }
+    });
+
+    alert("Payment review submitted.");
+    await loadAdminPayments();
+
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+/* ================= LIVE SESSION ================= */
 
 async function startLive() {
-  if (!requireLogin()) return;
-
-  const title = prompt("Enter your LIVE title:");
-
-  if (!title?.trim()) return;
+  if (!currentUser) {
+    showModal("authModal");
+    return;
+  }
 
   try {
+    const title = $("liveTitle")?.value.trim() || "VAP LIVE";
+
     const result = await workerRequest("/live/create", {
       method: "POST",
-      body: JSON.stringify({
+      body: {
         userId: currentUser.id,
-        title: title.trim()
-      })
+        title
+      }
     });
 
-    if (result.success === false) {
-      throw new Error(result.error || "Could not start LIVE.");
+    currentLiveSession = result.session || result;
+
+    const status = $("liveStatus");
+    if (status) {
+      status.textContent =
+        "LIVE session created. Streaming connection must be configured.";
     }
 
-    toast("LIVE session created.");
-
-    if ($("liveStatus")) {
-      $("liveStatus").textContent = "LIVE session created";
+    if ($("liveState")) {
+      $("liveState").textContent = "Session created";
     }
+
+    alert(
+      "LIVE session created. Camera preview is not the same as broadcasting."
+    );
 
   } catch (error) {
-    toast("LIVE error: " + error.message);
+    showMessage("liveStatus", error.message, "error");
   }
 }
 
 async function endLive() {
-  if (!requireLogin()) return;
+  if (!currentLiveSession) return;
 
   try {
+    const id =
+      currentLiveSession.id ||
+      currentLiveSession.sessionId;
+
     await workerRequest("/live/end", {
       method: "POST",
-      body: JSON.stringify({
-        userId: currentUser.id
-      })
+      body: { sessionId: id }
     });
 
-    toast("LIVE ended.");
+    currentLiveSession = null;
 
     if ($("liveStatus")) {
-      $("liveStatus").textContent = "Not live";
+      $("liveStatus").textContent = "LIVE session ended.";
+    }
+
+    if ($("liveState")) {
+      $("liveState").textContent = "Offline";
     }
 
   } catch (error) {
-    toast("End LIVE error: " + error.message);
+    showMessage("liveStatus", error.message, "error");
   }
 }
 
-/* ================= PAGE DATA ================= */
-
-async function loadPageData(page) {
-  if (page === "feed" || page === "home") {
-    await loadFeed();
-  }
-
-  if (page === "wallet") {
-    await loadWallet();
-    renderCoinPackages();
-    await loadPaymentHistory();
-  }
-
-  if (page === "admin") {
-    await loadAdmin();
-  }
-
-  if (page === "profile") {
-    await loadProfileData();
-  }
-}
-
-/* ================= EVENT HANDLERS ================= */
+/* ================= EVENT LISTENERS ================= */
 
 function bindEvents() {
-  document.addEventListener("click", async event => {
-    const button = event.target.closest("[data-action]");
-    if (!button) return;
 
-    const action = button.dataset.action;
-    const videoId = button.dataset.id;
-
-    if (action === "like") {
-      await likeVideo(videoId);
-    }
-
-    if (action === "comment") {
-      commentVideo(videoId);
-    }
-
-    if (action === "follow") {
-      await followUser(button.dataset.user);
-    }
-
-    if (action === "share") {
-      await shareVideo(videoId);
-    }
-
-    if (action === "buy-coins") {
-      await buyCoins(Number(button.dataset.index));
-    }
-
-    if (action === "approve-payment") {
-      await reviewPayment(videoId, "approved");
-    }
-
-    if (action === "reject-payment") {
-      await reviewPayment(videoId, "rejected");
-    }
-
-    if (action === "start-live") {
-      await startLive();
-    }
-
-    if (action === "end-live") {
-      await endLive();
-    }
-
-    if (action === "open-video") {
-      const video = await db.from("videos")
-        .select("id")
-        .eq("id", videoId)
-        .maybeSingle();
-
-      if (video.data) {
-        feedMode = "for-you";
-        navigate("feed");
-        await loadFeed();
-      }
+  $("authOpen")?.addEventListener("click", () => {
+    if (currentUser) {
+      signOut();
+    } else {
+      setAuthMode("login");
+      showModal("authModal");
     }
   });
 
-  document.addEventListener("submit", event => {
-    if (event.target.id === "vapCommentForm") {
-      postComment(event);
-    }
+  $("authForm")?.addEventListener("submit", handleAuth);
+
+  $("authSwitch")?.addEventListener("click", () => {
+    setAuthMode(authMode === "login" ? "signup" : "login");
   });
 
-  const searchInput = $("searchInput");
-
-  if (searchInput) {
-    searchInput.addEventListener("input", () => {
-      searchVideos(searchInput.value);
-    });
-  }
-
-  const uploadForm = $("uploadForm");
-
-  if (uploadForm) {
-    uploadForm.addEventListener("submit", event => {
-      event.preventDefault();
-
-      const file = $("videoFile")?.files?.[0];
-      const caption = $("uploadCaption")?.value || "";
-
-      uploadVideo(file, caption);
-    });
-  }
-
-  document.querySelectorAll("[data-feed-mode]").forEach(button => {
+  $$("[data-close]").forEach(button => {
     button.addEventListener("click", () => {
-      feedMode = button.dataset.feedMode;
+      hideModal(button.dataset.close);
+    });
+  });
+
+  $$("[data-page]").forEach(button => {
+    button.addEventListener("click", () => {
+      page(button.dataset.page);
+    });
+  });
+
+  $$("[data-feed]").forEach(button => {
+    button.addEventListener("click", () => {
+      feedMode = button.dataset.feed || "latest";
+
+      $$("[data-feed]").forEach(item => {
+        item.classList.toggle("active", item === button);
+      });
+
       loadFeed();
     });
   });
 
-  document.querySelectorAll("[data-page]").forEach(button => {
-    button.addEventListener("click", () => {
-      navigate(button.dataset.page);
-    });
+  $("uploadBtn")?.addEventListener("click", uploadVideo);
+
+  $("searchInput")?.addEventListener("input", event => {
+    clearTimeout(searchTimer);
+
+    searchTimer = setTimeout(() => {
+      searchVideos(event.target.value);
+    }, 350);
+  });
+
+  $("submitPaymentReference")?.addEventListener(
+    "click",
+    submitPaymentReference
+  );
+
+  $("refreshPaymentsBtn")?.addEventListener(
+    "click",
+    loadAdminPayments
+  );
+
+  $("goLiveBtn")?.addEventListener("click", startLive);
+  $("endLiveBtn")?.addEventListener("click", endLive);
+
+  document.addEventListener("click", event => {
+
+    const action = event.target.closest("[data-action]");
+
+    if (action) {
+      const type = action.dataset.action;
+      const id = action.dataset.id;
+
+      if (type === "like") toggleLike(id);
+      if (type === "comment") openComments(id);
+      if (type === "share") shareVideo(id);
+      if (type === "follow") toggleFollow(id);
+    }
+
+    const packageButton = event.target.closest("[data-buy-package]");
+    if (packageButton) {
+      buyCoinPackage(packageButton.dataset.buyPackage);
+    }
+
+    const paymentButton = event.target.closest("[data-payment-action]");
+    if (paymentButton) {
+      reviewPayment(
+        paymentButton.dataset.paymentId,
+        paymentButton.dataset.paymentAction
+      );
+    }
+
+    const videoResult = event.target.closest("[data-open-video]");
+    if (videoResult) {
+      page("feedPage");
+      alert("Refresh the feed to locate this video.");
+    }
+  });
+
+  $("searchOpen")?.addEventListener("click", () => {
+    page("searchPage");
+    $("searchInput")?.focus();
+  });
+
+  $("cameraSwitchBtn")?.addEventListener("click", async () => {
+    alert("Camera switching requires a configured live streaming publisher.");
   });
 }
 
-/* ================= INITIALIZE ================= */
+/* ================= AUTH STATE CHANGES ================= */
 
-async function initializeVAP() {
+function watchAuthChanges() {
+  if (!db) return;
+
+  db.auth.onAuthStateChange(async (_event, session) => {
+    currentUser = session?.user || null;
+
+    if (currentUser) {
+      await loadProfile();
+    } else {
+      currentProfile = null;
+    }
+
+    updateAuthButton();
+  });
+}
+
+/* ================= APP START ================= */
+
+async function initVAP() {
+  console.log("VAP ULTIMATE V7 starting...");
+
   if (!db) {
-    console.error("Supabase is not configured.");
-    toast("Set Supabase config.js first.");
+    console.error(
+      "VAP cannot start: check SUPABASE_URL and SUPABASE_ANON_KEY in config.js"
+    );
     return;
   }
 
   bindEvents();
 
-  try {
-    const { data } = await db.auth.getSession();
+  await restoreSession();
 
-    currentUser = data?.session?.user || null;
+  watchAuthChanges();
 
-    updateAuthUI();
+  updateAuthButton();
 
-    if (currentUser) {
-      await Promise.all([
-        loadProfileData(),
-        loadWallet()
-      ]);
-    }
+  await loadFeed();
 
-    renderCoinPackages();
-
-    await loadFeed();
-
-    const params = new URLSearchParams(location.search);
-    const sharedVideo = params.get("video");
-
-    if (sharedVideo) {
-      console.log("Shared video ID:", sharedVideo);
-    }
-
-  } catch (error) {
-    console.error("VAP initialization error:", error);
-    toast("App startup error: " + error.message);
-  }
+  console.log("VAP ULTIMATE V7 initialized.");
 }
 
 if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", initializeVAP);
+  document.addEventListener("DOMContentLoaded", initVAP);
 } else {
-  initializeVAP();
+  initVAP();
 }
-
-/* ================= END VAP APP.JS ================= */
 
 })();
